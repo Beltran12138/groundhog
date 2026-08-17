@@ -1,0 +1,12 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+state/
+.venv/
+venv/
+
+# Chinese draft for personal publishing, not part of the library
+writing/

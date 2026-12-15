@@ -7,6 +7,7 @@ the Store after every poll.
 """
 from __future__ import annotations
 
+import os
 import time
 from typing import Any, Callable, Optional
 
@@ -94,19 +95,76 @@ class Channel:
         return None if mid is None else str(mid)
 
     async def send_image(self, user_id: str, path: str) -> Optional[str]:
-        """Encrypt + upload to the WeChat CDN, then send. Reuses the SDK's
-        media pipeline (AES-128-ECB + getuploadurl + CDN POST)."""
+        """Encrypt (AES-128-ECB) -> getuploadurl -> CDN POST -> sendmessage.
+
+        Written here rather than via the SDK because wechatbot-sdk 0.5.0's
+        Python uploader only understands `upload_param`, while the server now
+        answers with `upload_full_url` alone (protocol.md: prefer full URL).
+        """
+        import hashlib
         from pathlib import Path
-        ctx = self.store.get(f"ctx:{user_id}", "")
-        self._parser._credentials = self.creds  # the SDK reads creds off the instance
+        from urllib.parse import quote
+
+        import aiohttp
+        from wechatbot.crypto import encode_aes_key_base64, encode_aes_key_hex, \
+            encrypt_aes_ecb, generate_aes_key
+        from wechatbot.protocol import CDN_BASE_URL
+        from wechatbot.types import MediaType, MessageItemType
+
+        data = Path(path).read_bytes()
+        key = generate_aes_key()
+        cipher = encrypt_aes_ecb(data, key)
+        filekey = os.urandom(16).hex()
         try:
-            res = await self._parser._send_content(
-                user_id, ctx, {"image": Path(path).read_bytes()})
+            info = await self.api.get_upload_url(
+                self.creds.base_url, self.creds.token, filekey=filekey,
+                media_type=int(MediaType.IMAGE), to_user_id=user_id, rawsize=len(data),
+                rawfilemd5=hashlib.md5(data).hexdigest(), filesize=len(cipher),
+                no_need_thumb=True, aeskey=encode_aes_key_hex(key))
         except ApiError as e:
             if e.is_session_expired:
                 raise SessionExpired(str(e)) from e
             raise
-        return res.message_id
+        url = (info.get("upload_full_url") or "").strip()
+        if not url:
+            if not info.get("upload_param"):
+                raise RuntimeError(f"getuploadurl returned no upload URL: keys={sorted(info)}")
+            url = (f"{CDN_BASE_URL}/upload?encrypted_query_param={quote(info['upload_param'])}"
+                   f"&filekey={quote(filekey)}")
+        param, err = None, None
+        for _ in range(3):
+            try:
+                async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=60)) as s:
+                    async with s.post(url, data=cipher,
+                                      headers={"Content-Type": "application/octet-stream"}) as r:
+                        if 400 <= r.status < 500:
+                            raise RuntimeError("CDN upload %s: %s" % (
+                                r.status, r.headers.get("x-error-message", "")))
+                        param = r.headers.get("x-encrypted-param") if r.status == 200 else None
+                        if param:
+                            break
+                        err = f"CDN upload HTTP {r.status}, no x-encrypted-param"
+            except RuntimeError:
+                raise
+            except Exception as e:  # network: retry
+                err = repr(e)
+        if not param:
+            raise RuntimeError(err or "CDN upload failed")
+        item = {"type": int(MessageItemType.IMAGE), "image_item": {
+            "media": {"encrypt_query_param": param, "aes_key": encode_aes_key_base64(key),
+                      "encrypt_type": 1},
+            "mid_size": len(cipher)}}
+        ctx = self.store.get(f"ctx:{user_id}", "")
+        msg = self.api.build_media_message(user_id, ctx, [item])
+        try:
+            resp = await self.api.send_message(self.creds.base_url, self.creds.token, msg)
+        except ApiError as e:
+            if e.is_session_expired:
+                raise SessionExpired(str(e)) from e
+            raise
+        self.log("image_uploaded", bytes=len(data), full_url=bool(info.get("upload_full_url")))
+        mid = resp.get("message_id")
+        return None if mid is None else str(mid)
 
 
 def window_state(store: Store, user_id: str, now: Optional[float] = None) -> dict[str, Any]:

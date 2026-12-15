@@ -188,6 +188,8 @@ class Runtime:
         if n >= MAX_SEND_ATTEMPTS:
             self.store.finish(row["id"], "failed", error=err)
             self.log("send_failed", out_id=row["id"], attempts=n, error=err)
+            if row["media_path"]:  # the persona already promised a photo: don't go silent
+                self.store.enqueue(row["user_id"], "（照片拍好了但发不出去……等会儿再试）", "system")
         else:
             self.log("send_retry", out_id=row["id"], attempts=n, error=err)
 

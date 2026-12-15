@@ -83,9 +83,9 @@ def reminder_tool(ctx: ToolContext, max_days: int = 30) -> Tool:
         return "OK: 提醒 #%d 设在 %s（%s）" % (rid, when, ctx.tz)
     return Tool("set_reminder",
                 "给自己设一个定时提醒：到时间你会被叫醒，主动给他发消息（比如他说明早面试，"
-                "你可以设在面试结束后问结果）。时间用纽约时间。",
+                "你可以设在面试结束后问结果）。时间用 " + ctx.tz + " 时区。",
                 {"type": "object", "properties": {
-                    "when": {"type": "string", "description": "纽约时间 'YYYY-MM-DD HH:MM'"},
+                    "when": {"type": "string", "description": ctx.tz + " 时间 'YYYY-MM-DD HH:MM'"},
                     "note": {"type": "string", "description": "到时候要做什么、为什么"}},
                  "required": ["when", "note"]}, fn)
 
@@ -106,7 +106,7 @@ def check_tool(ctx: ToolContext, checks: Dict[str, str], timeout: float = 20) ->
         text = out.decode("utf-8", "replace").strip()
         return (text[:2000] + "\n…(截断)") if len(text) > 2000 else (text or "(无输出)")
     return Tool("check_mac",
-                "在 Mac mini 上跑一个只读检查，把原始输出拿回来。只能从列表里选，不能写任意命令。",
+                "在运行你的这台机器上跑一个只读检查，把原始输出拿回来。只能从列表里选，不能写任意命令。",
                 {"type": "object", "properties": {
                     "check": {"type": "string", "enum": list(checks)}},
                  "required": ["check"]}, fn)

@@ -40,6 +40,7 @@ from .importer import describe, load_pairs  # noqa: E402
 from .jobs import DailyJob, letter_job, photo_job  # noqa: E402
 from .store import Store  # noqa: E402
 from .tools import ToolContext, build_tools  # noqa: E402
+from .moltbook import MoltbookClient, session_job as mb_session_job  # noqa: E402
 
 
 def _paths(home: Path) -> dict:
@@ -102,11 +103,9 @@ def _jobs(home: Path, store: Store, brain, owner: str) -> list:
     cfg_path = home / "config.json"
     if not cfg_path.exists() or brain is echo_brain:
         return []
-    j = json.loads(cfg_path.read_text("utf-8")).get("jobs")
-    if not j:
-        return []
+    j = json.loads(cfg_path.read_text("utf-8")).get("jobs") or {}
     x = lambda s: Path(s).expanduser()  # noqa: E731
-    tz, out = j["tz"], []
+    tz, out = j.get("tz", "America/New_York"), []
     if "photo" in j:
         p = j["photo"]
         out.append(DailyJob("morning_photo", p["at"], tz,
@@ -116,6 +115,16 @@ def _jobs(home: Path, store: Store, brain, owner: str) -> list:
         out.append(DailyJob("morning_letter", L["at"], tz,
                             letter_job(store, owner, x(L["prompt_file"]), x(L["persona_file"]),
                                        x(L["sent_dir"]), brain.complete, L["model"], tz)))
+    mb = json.loads(cfg_path.read_text("utf-8")).get("moltbook")
+    if mb:
+        ctx = getattr(_brain, "ctx", None) or ToolContext(store=store, owner=owner, log=brain.log)
+        client = MoltbookClient(x(mb["key_file"]), proxy=mb.get("proxy"))
+        owner_name = brain.cfg.owner_name
+        for name, s in mb["sessions"].items():
+            out.append(DailyJob(f"moltbook_{name}", s["at"], mb["tz"], mb_session_job(
+                brain, ctx, client, s["task"], x(mb["persona_file"]), x(mb["journal_dir"]),
+                owner_name, mb["account"], s["limits"], mb.get("max_rounds", 25), mb["tz"]),
+                grace_min=s.get("grace_min", 120)))
     return out
 
 
@@ -136,6 +145,20 @@ async def cmd_run(home: Path, _a) -> None:
             return await brain.fire_due_reminders(rt.enqueue_bubbles)
         rt.hooks.append(reminders)
     await rt.run()
+
+
+async def cmd_run_job(home: Path, a) -> None:
+    """Run one job immediately, outside its schedule. Side effects are real
+    (Moltbook writes happen; letters/photos go to the outbox for `run` to send)."""
+    p = _paths(home)
+    creds = await _creds(home)
+    store, log = Store(p["db"]), EventLog(p["log"])
+    brain = _brain(home, store, log, owner=creds.user_id, with_tools=True)
+    jobs = {j.name: j for j in _jobs(home, store, brain, creds.user_id)}
+    if a.name not in jobs:
+        raise SystemExit(f"no job {a.name}; have {sorted(jobs)}")
+    day = time.strftime("%Y-%m-%d")
+    print(await jobs[a.name].run(day))
 
 
 async def cmd_letter_dry(home: Path, _a) -> None:
@@ -209,12 +232,15 @@ def main() -> None:
     ih.add_argument("agent_db")
     ih.add_argument("--last", type=int, default=30)
     sub.add_parser("letter-dry")
+    rj = sub.add_parser("run-job", help="run one daily job now (real side effects)")
+    rj.add_argument("name")
     a = ap.parse_args()
     home = Path(a.home).expanduser()
     home.mkdir(parents=True, exist_ok=True, mode=0o700)
     fn = {"login": cmd_login, "import-openclaw": cmd_import, "run": cmd_run,
           "send": cmd_send, "status": cmd_status, "try": cmd_try,
-          "import-history": cmd_import_history, "letter-dry": cmd_letter_dry}[a.cmd]
+          "import-history": cmd_import_history, "letter-dry": cmd_letter_dry,
+          "run-job": cmd_run_job}[a.cmd]
     try:
         asyncio.run(fn(home, a))
     except KeyboardInterrupt:

@@ -154,13 +154,16 @@ class ChatBrain:
             self.store.add_turn("assistant", "\n\n".join(bubbles))
         return bubbles
 
-    async def respond(self, messages: List[dict]) -> str:
+    async def respond(self, messages: List[dict], tools: Optional[List[Tool]] = None,
+                      max_rounds: int = MAX_TOOL_ROUNDS) -> str:
         """The agent loop: call the model; while it asks for tools, run them
-        and feed the results back; stop at a text answer or MAX_TOOL_ROUNDS."""
-        by_name = {t.name: t for t in self.tools}
-        specs = [t.spec() for t in self.tools] or None
-        for rnd in range(MAX_TOOL_ROUNDS + 1):
-            last = rnd == MAX_TOOL_ROUNDS          # final round: no tools offered
+        and feed the results back; stop at a text answer or max_rounds.
+        `tools` overrides the chat toolset (e.g. a Moltbook session)."""
+        tools = self.tools if tools is None else tools
+        by_name = {t.name: t for t in tools}
+        specs = [t.spec() for t in tools] or None
+        for rnd in range(max_rounds + 1):
+            last = rnd == max_rounds               # final round: no tools offered
             msg, usage = await self._post(messages, tools=None if last else specs)
             calls = msg.get("tool_calls") or []
             self.log("llm", model=self.cfg.model, round=rnd, tool_calls=len(calls), **usage)

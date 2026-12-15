@@ -65,8 +65,22 @@ def photo_job(store: Store, owner: str, state_json: Path, tz: str) -> JobFn:
     return run
 
 
+DIARY_BLOCK = ("【你昨天真实经历的事（你自己的日记）】\n{diary}\n"
+               "可以自然地带出其中一两件，别照抄，也别全写进去。\n\n")
+
+
+def with_diary(prompt: str, diary: Optional[str]) -> str:
+    """Insert the diary before the closing output instruction, if present."""
+    if not diary:
+        return prompt
+    block = DIARY_BLOCK.format(diary=diary)
+    i = prompt.rfind("只输出消息正文")
+    return prompt[:i] + block + prompt[i:] if i >= 0 else prompt + "\n\n" + block
+
+
 def letter_job(store: Store, owner: str, prompt_file: Path, persona_file: Path,
-               sent_dir: Path, complete, model: str, tz: str) -> JobFn:
+               sent_dir: Path, complete, model: str, tz: str,
+               diary_dir: Optional[Path] = None) -> JobFn:
     """complete = ChatBrain.complete (messages, model=, max_tokens=) -> (text, usage)."""
     async def run(day: str) -> str:
         if not prompt_file.is_file():
@@ -77,6 +91,9 @@ def letter_job(store: Store, owner: str, prompt_file: Path, persona_file: Path,
         prompt = prompt_file.read_text("utf-8")
         if len(prompt) < 500:
             return f"skip: prompt too short ({len(prompt)})"
+        if diary_dir is not None:
+            from .nightly import latest_diary
+            prompt = with_diary(prompt, latest_diary(diary_dir, day))
         messages = [{"role": "system", "content": persona_file.read_text("utf-8")},
                     {"role": "user", "content": prompt}]
         text, usage = await complete(messages, model=model, max_tokens=8000)

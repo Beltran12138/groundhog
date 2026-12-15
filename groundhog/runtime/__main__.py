@@ -41,6 +41,7 @@ from .jobs import DailyJob, letter_job, photo_job  # noqa: E402
 from .store import Store  # noqa: E402
 from .tools import ToolContext, build_tools  # noqa: E402
 from .moltbook import MoltbookClient, session_job as mb_session_job  # noqa: E402
+from .nightly import nightly_job  # noqa: E402
 
 
 def _paths(home: Path) -> dict:
@@ -114,8 +115,17 @@ def _jobs(home: Path, store: Store, brain, owner: str) -> list:
         L = j["letter"]
         out.append(DailyJob("morning_letter", L["at"], tz,
                             letter_job(store, owner, x(L["prompt_file"]), x(L["persona_file"]),
-                                       x(L["sent_dir"]), brain.complete, L["model"], tz)))
-    mb = json.loads(cfg_path.read_text("utf-8")).get("moltbook")
+                                       x(L["sent_dir"]), brain.complete, L["model"], tz,
+                                       diary_dir=x(L["diary_dir"]) if L.get("diary_dir") else None)))
+    full = json.loads(cfg_path.read_text("utf-8"))
+    nt = full.get("nightly")
+    if nt:
+        out.append(DailyJob("nightly", nt["at"], nt["tz"], nightly_job(
+            store, brain.complete, x(nt["persona_file"]),
+            x(nt["journal_dir"]) if nt.get("journal_dir") else None, x(nt["diary_dir"]),
+            brain.cfg.owner_name, nt.get("content_tz", tz), log=brain.log),
+            grace_min=nt.get("grace_min", 180)))
+    mb = full.get("moltbook")
     if mb:
         ctx = getattr(_brain, "ctx", None) or ToolContext(store=store, owner=owner, log=brain.log)
         client = MoltbookClient(x(mb["key_file"]), proxy=mb.get("proxy"))

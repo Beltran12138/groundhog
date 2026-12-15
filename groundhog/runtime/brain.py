@@ -107,8 +107,9 @@ class ChatBrain:
         if self._system is None or sig != self._system_mtimes:
             parts = [p.read_text("utf-8").strip() for p in paths]
             if mems:
-                parts.append("---\n# 你的记事本（你自己记下的事，按时间）\n" + "\n".join(
-                    "- [%s] %s" % (time.strftime("%Y-%m-%d", time.localtime(m["ts"])), m["text"])
+                parts.append("---\n# 你的记事本（你自己记下的事，按时间；#编号 用于划掉）\n" + "\n".join(
+                    "- #%d [%s] %s" % (m["id"], time.strftime("%Y-%m-%d", time.localtime(m["ts"])),
+                                       m["text"])
                     for m in mems))
             rules = tool_rules(self.tools) if self.tools else NO_TOOLS
             parts.append(CHANNEL_RULES.format(max_bubbles=self.cfg.max_bubbles,

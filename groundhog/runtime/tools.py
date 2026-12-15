@@ -62,6 +62,20 @@ def remember_tool(ctx: ToolContext) -> Tool:
                  "required": ["text"]}, fn)
 
 
+def forget_tool(ctx: ToolContext) -> Tool:
+    async def fn(args: dict) -> str:
+        try:
+            mid = int(args.get("id"))
+        except (TypeError, ValueError):
+            return "ERROR: id 必须是记事本里的编号数字"
+        cur = ctx.store.db.execute(
+            "UPDATE memories SET retired=? WHERE id=? AND retired IS NULL", (time.time(), mid))
+        return "OK: 已划掉 #%d" % mid if cur.rowcount else "ERROR: 没有 #%d 这条" % mid
+    return Tool("forget",
+                "从你的记事本里划掉一条（他说你记错了、或者那件事已经不成立时用）。用条目前的 #编号。",
+                {"type": "object", "properties": {"id": {"type": "integer"}}, "required": ["id"]}, fn)
+
+
 # ── reminders ────────────────────────────────────────────────────────
 def reminder_tool(ctx: ToolContext, max_days: int = 30) -> Tool:
     async def fn(args: dict) -> str:
@@ -172,6 +186,7 @@ def build_tools(ctx: ToolContext, cfg: dict) -> List[Tool]:
     tools: List[Tool] = []
     if cfg.get("remember", True):
         tools.append(remember_tool(ctx))
+        tools.append(forget_tool(ctx))
     if cfg.get("reminders", True):
         tools.append(reminder_tool(ctx))
     if cfg.get("check_mac"):

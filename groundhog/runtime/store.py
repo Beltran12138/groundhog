@@ -48,6 +48,21 @@ CREATE TABLE IF NOT EXISTS turns (
     ts     REAL NOT NULL,
     source TEXT NOT NULL              -- 'live' / 'openclaw-import' / 'proactive'
 );
+CREATE TABLE IF NOT EXISTS memories (
+    id      INTEGER PRIMARY KEY,
+    text    TEXT NOT NULL,
+    ts      REAL NOT NULL,
+    source  TEXT NOT NULL,            -- 'tool' / 'nightly' / 'manual'
+    retired REAL                      -- set when superseded or removed
+);
+CREATE TABLE IF NOT EXISTS reminders (
+    id       INTEGER PRIMARY KEY,
+    due_ts   REAL NOT NULL,
+    note     TEXT NOT NULL,
+    created  REAL NOT NULL,
+    fired_at REAL,
+    result   TEXT
+);
 """
 
 MIGRATIONS = [
@@ -158,6 +173,30 @@ class Store:
         return self.db.execute(
             "SELECT attempts FROM outbox WHERE id=?", (out_id,)
         ).fetchone()["attempts"]
+
+    # ── long-term memory + self-set reminders (written by tools) ─────
+    def add_memory(self, text: str, source: str = "tool") -> int:
+        return self.db.execute("INSERT INTO memories(text,ts,source) VALUES(?,?,?)",
+                               (text, time.time(), source)).lastrowid
+
+    def memories(self, limit: int = 200) -> list:
+        return self.db.execute(
+            "SELECT * FROM memories WHERE retired IS NULL ORDER BY id DESC LIMIT ?", (limit,)
+        ).fetchall()[::-1]
+
+    def add_reminder(self, due_ts: float, note: str) -> int:
+        return self.db.execute("INSERT INTO reminders(due_ts,note,created) VALUES(?,?,?)",
+                               (due_ts, note, time.time())).lastrowid
+
+    def due_reminders(self, now: Optional[float] = None) -> list:
+        now = time.time() if now is None else now
+        return self.db.execute(
+            "SELECT * FROM reminders WHERE fired_at IS NULL AND due_ts <= ? ORDER BY due_ts",
+            (now,)).fetchall()
+
+    def fire_reminder(self, rid: int, result: str) -> None:
+        self.db.execute("UPDATE reminders SET fired_at=?, result=? WHERE id=?",
+                        (time.time(), result[:300], rid))
 
     def counts(self) -> dict:
         q = lambda sql: [tuple(r) for r in self.db.execute(sql).fetchall()]  # noqa: E731

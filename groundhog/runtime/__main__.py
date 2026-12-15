@@ -39,6 +39,7 @@ from .ilink import Channel, window_state  # noqa: E402
 from .importer import describe, load_pairs  # noqa: E402
 from .jobs import DailyJob, letter_job, photo_job  # noqa: E402
 from .store import Store  # noqa: E402
+from .tools import ToolContext, build_tools  # noqa: E402
 
 
 def _paths(home: Path) -> dict:
@@ -80,14 +81,21 @@ async def cmd_import(home: Path, a) -> None:
           f"ctx={'yes' if ctx_file.exists() else 'no'}, cursor={'yes' if sync_file.exists() else 'no'})")
 
 
-def _brain(home: Path, store: Store, log):
-    """ChatBrain if home/config.json names persona files, else the echo brain."""
+def _brain(home: Path, store: Store, log, owner: str = "", with_tools: bool = False):
+    """ChatBrain if home/config.json names persona files, else the echo brain.
+    Tools are only attached for the live runtime (`run`), never for dry runs."""
     cfg_path = home / "config.json"
     if not cfg_path.exists():
         return echo_brain
     cfg = json.loads(cfg_path.read_text("utf-8"))
     key = json.loads((home / "secrets.json").read_text("utf-8"))["deepseek_api_key"]
-    return ChatBrain(BrainConfig(api_key=key, **cfg.get("brain", {})), store, log)
+    tools = []
+    if with_tools and "tools" in cfg:
+        ctx = ToolContext(store=store, owner=owner, log=log,
+                          tz=cfg.get("jobs", {}).get("tz", "America/New_York"))
+        tools = build_tools(ctx, cfg["tools"])
+        _brain.ctx = ctx  # so cmd_run can hand it the sender's wake-up
+    return ChatBrain(BrainConfig(api_key=key, **cfg.get("brain", {})), store, log, tools=tools)
 
 
 def _jobs(home: Path, store: Store, brain, owner: str) -> list:
@@ -115,11 +123,18 @@ async def cmd_run(home: Path, _a) -> None:
     p = _paths(home)
     creds = await _creds(home)
     store, log = Store(p["db"]), EventLog(p["log"])
-    brain = _brain(home, store, log)
+    brain = _brain(home, store, log, owner=creds.user_id, with_tools=True)
     jobs = _jobs(home, store, brain, creds.user_id)
-    log("jobs", names=[f"{j.name}@{j.at} {j.tz}" for j in jobs])
+    log("jobs", names=[f"{j.name}@{j.at} {j.tz}" for j in jobs],
+        tools=[t.name for t in getattr(brain, "tools", [])])
     rt = Runtime(store, Channel(creds, store, log), brain, log,
                  owner=creds.user_id, jobs=jobs)
+    if getattr(brain, "tools", None):
+        _brain.ctx.wake_sender = rt.wake_sender.set
+
+        async def reminders():
+            return await brain.fire_due_reminders(rt.enqueue_bubbles)
+        rt.hooks.append(reminders)
     await rt.run()
 
 

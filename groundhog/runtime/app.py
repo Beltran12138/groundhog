@@ -56,6 +56,7 @@ class Runtime:
         self.owner = owner            # only this WeChat user may talk to the bot
         self.debounce_s = debounce_s  # wait for a burst of messages to finish
         self.jobs = jobs or []        # DailyJob list (see jobs.py)
+        self.hooks: list = []         # async callables polled by the scheduler (e.g. reminders)
         self.wake_worker = asyncio.Event()
         self.wake_sender = asyncio.Event()
         self.stopped = False
@@ -169,7 +170,18 @@ class Runtime:
                 except Exception as e:
                     self.store.put(f"job:{job.name}:{day}", "failed: " + repr(e)[:200])
                     self.log("job_failed", name=job.name, day=day, error=repr(e))
+            for hook in self.hooks:
+                try:
+                    if await hook():
+                        self.wake_sender.set()
+                except Exception as e:
+                    self.log("hook_failed", hook=getattr(hook, "__name__", "?"), error=repr(e))
             await asyncio.sleep(20)
+
+    def enqueue_bubbles(self, bubbles: List[str], source: str = "proactive") -> None:
+        for text, at in zip(bubbles, bubble_delays(bubbles, time.time())):
+            self.store.enqueue(self.owner, text, source, not_before=at)
+        self.wake_sender.set()
 
     def _retry_or_fail(self, row, err: str) -> None:
         n = self.store.bump_attempt(row["id"], err)

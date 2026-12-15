@@ -28,6 +28,7 @@ except ImportError:  # pragma: no cover
     ZoneInfo = None  # type: ignore
 
 from .store import Store
+from .tools import Tool, dumps_args, tool_rules
 
 DEEPSEEK_URL = "https://api.deepseek.com/chat/completions"
 
@@ -36,10 +37,15 @@ CHANNEL_RULES = """\
 # 运行环境（系统事实，不是人设）
 
 - 你在微信上和 {owner_name} 一对一聊天。空一行 = 一个新气泡；一次回复最多 {max_bubbles} 个气泡。
-- 你现在**没有任何工具**：不能执行命令、不能读写文件、不能查网页、不能现拍照片、不能发语音。
-  他让你做这些事时，直说「这个我现在做不了」，**绝不假装已经做了或编造结果**。
+{tool_rules}
 - 每条他发来的消息前面有一行「(现在：…)」，那是系统给你的真实时间，不是他打的字，不要复述它。
 """
+
+NO_TOOLS = """\
+- 你现在**没有任何工具**：不能执行命令、不能读写文件、不能查网页、不能现拍照片、不能发语音。
+  他让你做这些事时，直说「这个我现在做不了」，**绝不假装已经做了或编造结果**。"""
+
+MAX_TOOL_ROUNDS = 4
 
 
 @dataclass
@@ -84,22 +90,32 @@ def _now_line(last_user_ts: Optional[float], now: float) -> str:
 
 
 class ChatBrain:
-    def __init__(self, cfg: BrainConfig, store: Store, log: Callable[..., None]):
+    def __init__(self, cfg: BrainConfig, store: Store, log: Callable[..., None],
+                 tools: Optional[List[Tool]] = None):
         self.cfg, self.store, self.log = cfg, store, log
+        self.tools: List[Tool] = tools or []
         self._system: Optional[str] = None
         self._system_mtimes: tuple = ()
 
     # ── context ───────────────────────────────────────────────────────
     def system_prompt(self) -> str:
         paths = [Path(p).expanduser() for p in self.cfg.persona_files]
-        mtimes = tuple(p.stat().st_mtime for p in paths)
-        if self._system is None or mtimes != self._system_mtimes:
+        mems = self.store.memories()
+        # Rebuilt only when a persona file or the memory list changes, so the
+        # cached prefix survives every ordinary turn.
+        sig = (tuple(p.stat().st_mtime for p in paths), tuple(m["id"] for m in mems))
+        if self._system is None or sig != self._system_mtimes:
             parts = [p.read_text("utf-8").strip() for p in paths]
+            if mems:
+                parts.append("---\n# 你的记事本（你自己记下的事，按时间）\n" + "\n".join(
+                    "- [%s] %s" % (time.strftime("%Y-%m-%d", time.localtime(m["ts"])), m["text"])
+                    for m in mems))
+            rules = tool_rules(self.tools) if self.tools else NO_TOOLS
             parts.append(CHANNEL_RULES.format(max_bubbles=self.cfg.max_bubbles,
-                                              owner_name=self.cfg.owner_name))
-            self._system, self._system_mtimes = "\n\n".join(parts), mtimes
+                                              owner_name=self.cfg.owner_name, tool_rules=rules))
+            self._system, self._system_mtimes = "\n\n".join(parts), sig
             self.log("system_prompt_loaded", chars=len(self._system),
-                     files=[p.name for p in paths])
+                     files=[p.name for p in paths], memories=len(mems))
         return self._system
 
     def history(self) -> List[dict]:
@@ -129,23 +145,80 @@ class ChatBrain:
     async def __call__(self, inbox_rows: List) -> List[str]:
         now = time.time()
         user_text = "\n".join(r["text"] for r in inbox_rows)
-        messages = self.build_messages(user_text, now)
-
-        reply, usage = await self.complete(messages)
+        reply = await self.respond(self.build_messages(user_text, now))
         bubbles = split_bubbles(reply, self.cfg.max_bubbles)
         # Record the turn pair only after a successful call, so a failed call
         # leaves history untouched and the inbox rows get retried.
         self.store.add_turn("user", user_text, ts=now)
         if bubbles:
             self.store.add_turn("assistant", "\n\n".join(bubbles))
-        self.log("llm", model=self.cfg.model, **usage, bubbles=len(bubbles))
         return bubbles
+
+    async def respond(self, messages: List[dict]) -> str:
+        """The agent loop: call the model; while it asks for tools, run them
+        and feed the results back; stop at a text answer or MAX_TOOL_ROUNDS."""
+        by_name = {t.name: t for t in self.tools}
+        specs = [t.spec() for t in self.tools] or None
+        for rnd in range(MAX_TOOL_ROUNDS + 1):
+            last = rnd == MAX_TOOL_ROUNDS          # final round: no tools offered
+            msg, usage = await self._post(messages, tools=None if last else specs)
+            calls = msg.get("tool_calls") or []
+            self.log("llm", model=self.cfg.model, round=rnd, tool_calls=len(calls), **usage)
+            if not calls:
+                return (msg.get("content") or "").strip()
+            messages.append({"role": "assistant", "content": msg.get("content") or "",
+                             "tool_calls": calls})
+            for c in calls:
+                fn = c.get("function", {})
+                name = fn.get("name", "")
+                try:
+                    args = json.loads(fn.get("arguments") or "{}")
+                except json.JSONDecodeError:
+                    args = {}
+                tool = by_name.get(name)
+                try:
+                    result = await tool.fn(args) if tool else f"ERROR: 没有叫 {name} 的工具"
+                except Exception as e:  # a broken tool must not kill the turn
+                    result = f"ERROR: 工具出错 {e!r}"
+                self.log("tool", name=name, args=dumps_args(args), result=result[:300])
+                messages.append({"role": "tool", "tool_call_id": c.get("id"), "content": result})
+        return ""
+
+    async def fire_due_reminders(self, enqueue: Callable[[List[str]], None]) -> int:
+        """Called by the scheduler: wake the persona for each due reminder."""
+        fired = 0
+        for r in self.store.due_reminders():
+            self.store.fire_reminder(r["id"], "firing")
+            note = "(系统：你之前给自己设的提醒到时间了：%s。现在决定要不要主动给他发消息，发就直接写消息正文。)" % r["note"]
+            try:
+                reply = await self.respond(self.build_messages(note, time.time()))
+            except Exception as e:
+                self.store.fire_reminder(r["id"], f"failed: {e!r}")
+                self.log("reminder_failed", id=r["id"], error=repr(e))
+                continue
+            bubbles = split_bubbles(reply, self.cfg.max_bubbles)
+            self.store.add_turn("user", note, source="reminder")
+            if bubbles:
+                self.store.add_turn("assistant", "\n\n".join(bubbles), source="reminder")
+                enqueue(bubbles)
+            self.store.fire_reminder(r["id"], f"sent {len(bubbles)} bubbles")
+            self.log("reminder", id=r["id"], bubbles=len(bubbles))
+            fired += 1
+        return fired
 
     async def complete(self, messages: List[dict], model: Optional[str] = None,
                        max_tokens: Optional[int] = None) -> tuple:
+        """Plain completion without tools (used by daily jobs and `try`)."""
+        msg, usage = await self._post(messages, model=model, max_tokens=max_tokens)
+        return (msg.get("content") or "").strip(), usage
+
+    async def _post(self, messages: List[dict], tools: Optional[list] = None,
+                    model: Optional[str] = None, max_tokens: Optional[int] = None) -> tuple:
         body = {"model": model or self.cfg.model, "messages": messages,
                 "max_tokens": max_tokens or self.cfg.max_tokens,
                 "temperature": self.cfg.temperature, **self.cfg.extra}
+        if tools:
+            body["tools"] = tools
         headers = {"Authorization": f"Bearer {self.cfg.api_key}",
                    "Content-Type": "application/json"}
         t0 = time.time()
@@ -154,7 +227,6 @@ class ChatBrain:
                 payload = await r.json(content_type=None)
                 if r.status != 200:
                     raise RuntimeError(f"deepseek HTTP {r.status}: {str(payload)[:300]}")
-        msg = payload["choices"][0]["message"]
         u = payload.get("usage", {})
         usage = {
             "ms": int((time.time() - t0) * 1000),
@@ -164,7 +236,7 @@ class ChatBrain:
             "completion": u.get("completion_tokens"),
             "finish": payload["choices"][0].get("finish_reason"),
         }
-        return (msg.get("content") or "").strip(), usage
+        return payload["choices"][0]["message"], usage
 
 
 def bubble_delays(bubbles: List[str], start: float) -> List[float]:

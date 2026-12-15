@@ -67,16 +67,16 @@ def test_call_records_turns_only_on_success(tmp_path):
     brain, store, _ = make(tmp_path)
 
     async def ok(messages, **kw):
-        return "嗯\n\n你呢", {"ms": 1}
+        return {"content": "嗯\n\n你呢"}, {"ms": 1}
 
     async def boom(messages, **kw):
         raise RuntimeError("down")
 
-    brain.complete = boom
+    brain._post = boom
     with pytest.raises(RuntimeError):
         asyncio.run(brain([{"text": "hi"}]))
     assert store.turns_since(0) == []
-    brain.complete = ok
+    brain._post = ok
     assert asyncio.run(brain([{"text": "hi"}, {"text": "在吗"}])) == ["嗯", "你呢"]
     assert [(r["role"], r["text"]) for r in store.turns_since(0)] == [
         ("user", "hi\n在吗"), ("assistant", "嗯\n\n你呢")]

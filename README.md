@@ -101,6 +101,36 @@ observation into new words slips past it. Semantic near-duplicate detection
 (embedding similarity against the last K messages) is the obvious next layer and
 is not implemented yet.
 
+## Optional: an always-on runtime (`groundhog.runtime`)
+
+The core library above stays dependency-free and never calls an LLM. The
+`runtime` extra is a small, separate piece that runs one companion persona over
+WeChat (via the iLink bot protocol) on a home machine. It exists because the
+composer needs something to deliver its output, and because the delivery side
+has its own lessons:
+
+- **Three tasks around one SQLite file** — poller (inbox), worker (brain →
+  outbox), sender (outbox → network), plus a daily-job scheduler. They only talk
+  through the database, so any of them can restart without losing a message,
+  and every step is replayable from the JSONL event trace.
+- **Context ordered for prompt caching** — frozen system prompt, append-only
+  history whose window jumps in steps, and the clock only in the last message.
+  Measured: ~98% of prompt tokens served from cache on consecutive turns.
+- **The channel's real limits are encoded, not discovered in production** —
+  iLink only lets a bot send within 24h of the user's last message, and
+  (measured) at most 10 messages per user turn. The sender checks both before
+  calling the API.
+- **Daily jobs fail closed** — a job runs once per local day inside a grace
+  window, is marked before it runs (no double sends), and skips stale inputs.
+
+```bash
+pip install -e ".[runtime]"
+python -m groundhog.runtime --home ~/.groundhog-runtime login   # QR-bind a bot
+python -m groundhog.runtime --home ~/.groundhog-runtime run
+```
+
+Persona files, credentials and chat history live under `--home`, never in the repo.
+
 ## Install
 
 ```bash

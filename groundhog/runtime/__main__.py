@@ -1,0 +1,210 @@
+"""CLI:  python -m groundhog.runtime --home ~/.groundhog-runtime <command>
+
+  login                      QR-bind a new bot (prints a URL to scan)
+  import-openclaw <acct.json> take over an OpenClaw weixin account (token,
+                             context_token, poll cursor) — stop OpenClaw first
+  run                        start the always-on loop (P0: echo brain)
+  send <text>                queue a proactive message to the owner
+  status                     counts + send-window state
+"""
+from __future__ import annotations
+
+import os
+
+# python.org builds on macOS ship without a CA bundle, so every TLS handshake
+# fails. aiohttp builds its SSL context at import time, so this must run
+# before anything imports aiohttp.
+if "SSL_CERT_FILE" not in os.environ:
+    try:
+        import certifi
+        os.environ["SSL_CERT_FILE"] = certifi.where()
+    except ImportError:
+        pass
+
+import argparse  # noqa: E402
+import asyncio  # noqa: E402
+import json  # noqa: E402
+from datetime import datetime, timezone
+from pathlib import Path
+
+from wechatbot.auth import load_credentials, login, save_credentials
+from wechatbot.protocol import ILinkApi
+from wechatbot.types import Credentials
+
+import time  # noqa: E402
+
+from .app import EventLog, Runtime, echo_brain  # noqa: E402
+from .brain import BrainConfig, ChatBrain, split_bubbles  # noqa: E402
+from .ilink import Channel, window_state  # noqa: E402
+from .importer import describe, load_pairs  # noqa: E402
+from .jobs import DailyJob, letter_job, photo_job  # noqa: E402
+from .store import Store  # noqa: E402
+
+
+def _paths(home: Path) -> dict:
+    return {"creds": home / "credentials.json", "db": home / "state.db",
+            "log": home / "logs" / "events.jsonl"}
+
+
+async def _creds(home: Path) -> Credentials:
+    c = await load_credentials(_paths(home)["creds"])
+    if c is None:
+        raise SystemExit("no credentials — run `login` or `import-openclaw` first")
+    return c
+
+
+async def cmd_login(home: Path, _a) -> None:
+    c = await login(ILinkApi(bot_agent="groundhog-runtime/0.1"),
+                    cred_path=_paths(home)["creds"], force=True)
+    print(f"bound bot {c.account_id} for user {c.user_id}")
+
+
+async def cmd_import(home: Path, a) -> None:
+    acct = Path(a.account_json).expanduser()
+    data = json.loads(acct.read_text("utf-8"))
+    stem = acct.name[: -len(".json")]                      # e.g. <hex>-im-bot
+    account_id = stem.replace("-im-bot", "@im.bot")
+    creds = Credentials(token=data["token"], base_url=data["baseUrl"],
+                        account_id=account_id, user_id=data["userId"],
+                        saved_at=datetime.now(timezone.utc).isoformat())
+    await save_credentials(creds, _paths(home)["creds"])
+    store = Store(_paths(home)["db"])
+    ctx_file = acct.with_name(stem + ".context-tokens.json")
+    if ctx_file.exists():
+        for uid, tok in json.loads(ctx_file.read_text("utf-8")).items():
+            store.put(f"ctx:{uid}", tok)
+    sync_file = acct.with_name(stem + ".sync.json")
+    if sync_file.exists():
+        store.put("cursor", json.loads(sync_file.read_text("utf-8"))["get_updates_buf"])
+    print(f"imported {account_id} → {home}  (owner {creds.user_id}; "
+          f"ctx={'yes' if ctx_file.exists() else 'no'}, cursor={'yes' if sync_file.exists() else 'no'})")
+
+
+def _brain(home: Path, store: Store, log):
+    """ChatBrain if home/config.json names persona files, else the echo brain."""
+    cfg_path = home / "config.json"
+    if not cfg_path.exists():
+        return echo_brain
+    cfg = json.loads(cfg_path.read_text("utf-8"))
+    key = json.loads((home / "secrets.json").read_text("utf-8"))["deepseek_api_key"]
+    return ChatBrain(BrainConfig(api_key=key, **cfg.get("brain", {})), store, log)
+
+
+def _jobs(home: Path, store: Store, brain, owner: str) -> list:
+    cfg_path = home / "config.json"
+    if not cfg_path.exists() or brain is echo_brain:
+        return []
+    j = json.loads(cfg_path.read_text("utf-8")).get("jobs")
+    if not j:
+        return []
+    x = lambda s: Path(s).expanduser()  # noqa: E731
+    tz, out = j["tz"], []
+    if "photo" in j:
+        p = j["photo"]
+        out.append(DailyJob("morning_photo", p["at"], tz,
+                            photo_job(store, owner, x(p["state_json"]), tz)))
+    if "letter" in j:
+        L = j["letter"]
+        out.append(DailyJob("morning_letter", L["at"], tz,
+                            letter_job(store, owner, x(L["prompt_file"]), x(L["persona_file"]),
+                                       x(L["sent_dir"]), brain.complete, L["model"], tz)))
+    return out
+
+
+async def cmd_run(home: Path, _a) -> None:
+    p = _paths(home)
+    creds = await _creds(home)
+    store, log = Store(p["db"]), EventLog(p["log"])
+    brain = _brain(home, store, log)
+    jobs = _jobs(home, store, brain, creds.user_id)
+    log("jobs", names=[f"{j.name}@{j.at} {j.tz}" for j in jobs])
+    rt = Runtime(store, Channel(creds, store, log), brain, log,
+                 owner=creds.user_id, jobs=jobs)
+    await rt.run()
+
+
+async def cmd_letter_dry(home: Path, _a) -> None:
+    """Write today's letter without sending or recording it."""
+    store = Store(_paths(home)["db"])
+    brain = _brain(home, store, lambda *x, **k: None)
+    L = json.loads((home / "config.json").read_text("utf-8"))["jobs"]["letter"]
+    prompt = Path(L["prompt_file"]).expanduser().read_text("utf-8")
+    persona = Path(L["persona_file"]).expanduser().read_text("utf-8")
+    text, usage = await brain.complete(
+        [{"role": "system", "content": persona}, {"role": "user", "content": prompt}],
+        model=L["model"], max_tokens=8000)
+    print(json.dumps(usage, ensure_ascii=False))
+    print(f"--- {len(text)} chars ---")
+    print(text)
+
+
+async def cmd_try(home: Path, a) -> None:
+    """Dry run: what would she answer? Nothing is stored or sent."""
+    store = Store(_paths(home)["db"])
+    brain = _brain(home, store, lambda *x, **k: None)
+    if brain is echo_brain:
+        raise SystemExit("no config.json — echo brain only")
+    messages = brain.build_messages(a.text, time.time())
+    reply, usage = await brain.complete(messages)
+    print(json.dumps(usage, ensure_ascii=False))
+    for b in split_bubbles(reply, brain.cfg.max_bubbles):
+        print("▸", b)
+
+
+async def cmd_import_history(home: Path, a) -> None:
+    store = Store(_paths(home)["db"])
+    if store.db.execute("SELECT COUNT(*) AS n FROM turns").fetchone()["n"]:
+        raise SystemExit("turns table not empty — refusing to import twice")
+    pairs = load_pairs(Path(a.agent_db).expanduser())
+    print("found", describe(pairs))
+    for ts, u, r in pairs[-a.last:]:
+        store.add_turn("user", u, source="openclaw-import", ts=ts)
+        store.add_turn("assistant", r, source="openclaw-import", ts=ts + 1)
+    print(f"imported last {min(a.last, len(pairs))} pairs")
+
+
+async def cmd_send(home: Path, a) -> None:
+    creds = await _creds(home)
+    out_id = Store(_paths(home)["db"]).enqueue(creds.user_id, a.text, "manual")
+    print(f"queued outbox #{out_id}; a running `run` sends it within ~5s")
+
+
+async def cmd_status(home: Path, _a) -> None:
+    creds = await _creds(home)
+    store = Store(_paths(home)["db"])
+    print(json.dumps({"bot": creds.account_id, "owner": creds.user_id,
+                      **store.counts(), "window": window_state(store, creds.user_id)},
+                     ensure_ascii=False, indent=2))
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(prog="groundhog.runtime")
+    ap.add_argument("--home", default=os.environ.get("GROUNDHOG_HOME", "~/.groundhog-runtime"))
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("login")
+    imp = sub.add_parser("import-openclaw")
+    imp.add_argument("account_json")
+    sub.add_parser("run")
+    s = sub.add_parser("send")
+    s.add_argument("text")
+    sub.add_parser("status")
+    t = sub.add_parser("try")
+    t.add_argument("text")
+    ih = sub.add_parser("import-history")
+    ih.add_argument("agent_db")
+    ih.add_argument("--last", type=int, default=30)
+    sub.add_parser("letter-dry")
+    a = ap.parse_args()
+    home = Path(a.home).expanduser()
+    home.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fn = {"login": cmd_login, "import-openclaw": cmd_import, "run": cmd_run,
+          "send": cmd_send, "status": cmd_status, "try": cmd_try,
+          "import-history": cmd_import_history, "letter-dry": cmd_letter_dry}[a.cmd]
+    try:
+        asyncio.run(fn(home, a))
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()

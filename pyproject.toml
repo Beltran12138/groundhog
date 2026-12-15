@@ -21,6 +21,7 @@ dependencies = []
 
 [project.optional-dependencies]
 dev = ["pytest>=7"]
+runtime = ["wechatbot-sdk==0.5.0", "certifi", "tzdata; sys_platform == 'win32'"]
 
 [tool.setuptools.packages.find]
 include = ["groundhog*"]
